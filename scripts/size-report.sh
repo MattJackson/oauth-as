@@ -179,6 +179,13 @@ ROWS=(
 # README.md's Cost section from the same run.
 budget_for() {
   case "$HOST_TRIPLE:$1" in
+    # RE-BASELINED 2026-12-01 for 1.2.0 on CI aarch64-apple-darwin, ONLY the three rows that left
+    # their band. WHAT BOUGHT IT: RFC 6749 s4.1.2.1 / RFC 9126 s4 error redirects. The client and
+    # redirect URI check moved into one shared function (validated_redirect_target) that the PAR
+    # refusals now also call, and a used request_uri writes back a spent marker. CI measured default
+    # 241,829 (+165 over 236 KiB), jwt (seam only) 277,897 (+393 over 271 KiB) and all-features
+    # 1,727,950 (+2,510 over 1685 KiB). Per the +/-1.5%, KiB-rounded rule: budgets 240 / 276 /
+    # 1713 KiB, floors 232 / 267 / 1662 KiB. Every other row stayed inside its band and is untouched.
     # RE-BASELINED 2026-11-02 for 1.0.1 on CI aarch64-apple-darwin, rustc 1.98.0.
     # The patched p256 0.14 / crypto-bigint 0.7.10 arithmetic adds called code to
     # the ES256 backend. CI measured jwt-p256 347,772 bytes and all-features
@@ -261,7 +268,7 @@ budget_for() {
     # measured at 25,113 bytes when it landed and none of it has been given back; it is what stops
     # a contained token staying live because an issuance was already in flight across a signing
     # await.
-    aarch64-apple-darwin:default) echo 241664 ;;
+    aarch64-apple-darwin:default) echo 245760 ;;
     # + the HTTP service with a request dispatched to every route. MEASURED 423,691, against the
     # 438,009 this row was set from at 0.9.1: down 14,318. The `default` row underneath it accounts
     # for 13,463 of that; the remaining 855 is this surface's own, and is small enough that it is
@@ -287,7 +294,7 @@ budget_for() {
     # the signing path. The row is flat; the code underneath it is not.
     # Budget down from 271,360 to 260,096. The old number was 15 KB above the measurement, which is
     # more slack than this row has ever needed.
-    aarch64-apple-darwin:"jwt (seam only)") echo 277504 ;;
+    aarch64-apple-darwin:"jwt (seam only)") echo 282624 ;;
     # + the built-in p256 backend, which is what every consumer of `jwt` had before the seam.
     # MEASURED 292,418, UP 749 from 291,669 at 0.9.1 -- the only gated row in the table that grew
     # across this release. 749 bytes is the seam's own overhead moving slightly and not a subsystem
@@ -329,7 +336,7 @@ budget_for() {
     #     marginal cost in a binary that already parses JSON for something else is 30,629 bytes.
     #     (The 24 KiB quoted for this before was taken pre-remap and pre-`ScopeSet`; 30,629 is the
     #     figure from this run.)
-    aarch64-apple-darwin:all-features) echo 1725440 ;;
+    aarch64-apple-darwin:all-features) echo 1754112 ;;
     *) echo "" ;;
   esac
 }
@@ -406,7 +413,7 @@ floor_for() {
     # all-features 1,420,273 -> 1366 KiB.
     #
     # MEASURED 221,026, budget 225,280. 221,026 - 1.5% = 217,710, down to 212 KiB.
-    aarch64-apple-darwin:default) echo 233472 ;;
+    aarch64-apple-darwin:default) echo 237568 ;;
     # MEASURED 423,691, budget 430,080. Down to 407 KiB. This row is the core plus the HTTP
     # surface; if exercise_http::plane() stops dispatching, the row falls back to roughly the
     # `default` row's 221 KB and this floor is 195 KB above that.
@@ -416,7 +423,7 @@ floor_for() {
     # MEASURED 256,106, budget 260,096. Down to 246 KiB. The tightest band in the table in
     # absolute terms after `default`, and the row the 0.9.2 notes describe as flat: it moved 385
     # bytes across a whole release, so 4 KB of downward slack is generous for it.
-    aarch64-apple-darwin:"jwt (seam only)") echo 268288 ;;
+    aarch64-apple-darwin:"jwt (seam only)") echo 273408 ;;
     # MEASURED 292,418, budget 296,960. Down to 281 KiB. The gap to the seam-only floor is what
     # stops the built-in p256 backend disappearing from the probe unnoticed.
     # 1.0.1 CI measurement 347,772 -1.5%, rounded down to 334 KiB.
@@ -427,7 +434,7 @@ floor_for() {
     # the largest in the table in bytes and the same 1.56% in proportion. Read the note above
     # before trusting this one to notice a single feature: it will not.
     # 1.0.1 CI measurement 1,699,680 -1.5%, rounded down to 1634 KiB.
-    aarch64-apple-darwin:all-features) echo 1673216 ;;
+    aarch64-apple-darwin:all-features) echo 1701888 ;;
     *) echo "" ;;
   esac
 }
