@@ -875,6 +875,34 @@ fn pushed_authorization_response_debug_redacts_the_request_uri() {
     assert!(printed.contains("90"), "{printed:?}");
 }
 
+/// A pushed request that was never used is not the spent marker, so a host that peeks at its store
+/// for pending requests (to put up a consent screen, say) still sees it.
+#[tokio::test]
+async fn a_live_pushed_request_is_not_spent() {
+    let clock = TestClock::new();
+    let server = server_with(config(), clock).await;
+    let challenge = challenge();
+    let pushed = server
+        .pushed_authorization_request(
+            &ClientId::new("app"),
+            Some("app-secret"),
+            &pushed_parameters(&challenge),
+        )
+        .await
+        .unwrap();
+
+    let live = server
+        .store()
+        .take_pushed_authorization_request(&pushed.request_uri)
+        .await
+        .unwrap()
+        .expect("the pushed record is stored");
+    assert!(
+        !live.is_spent(),
+        "a live request was taken for the spent marker"
+    );
+}
+
 /// ATTACK, RFC 9126 s7.3. What a used handle leaves behind must not be a request. If the marker
 /// kept the pushed parameters, a store reader (a backup, a host's own peek, a later bug that
 /// skipped `is_spent`) would hold everything the original authorization said, `code_challenge`
@@ -904,6 +932,7 @@ async fn a_used_handle_leaves_a_marker_with_no_request_in_it() {
         .await
         .unwrap()
         .expect("the spent marker is stored under the handle");
+    assert!(marker.is_spent());
     assert_eq!(marker.client_id, ClientId::new("app"));
     assert_eq!(
         marker.redirect_uri.as_deref(),
