@@ -415,6 +415,39 @@ impl PushedAuthorizationRequest {
             dpop_jkt: self.dpop_jkt.as_deref().map(Into::into),
         }
     }
+
+    /// Whether this is the SPENT MARKER a used handle leaves in the store, rather than a request.
+    ///
+    /// [`AuthorizationServer::validate_pushed_authorization_request`] consumes a handle and puts
+    /// back, under the same key and with the same deadline, a record with every authorization
+    /// parameter stripped. It lets a second presentation of the handle be refused by redirect to
+    /// the client (RFC 9126 section 4, RFC 6749 section 4.1.2.1) rather than as an unknown handle.
+    /// The library itself never treats one as a request. A HOST that reads its own store for
+    /// pending pushed requests (to decide whether to show a consent screen, say) must skip
+    /// records for which this is true, exactly as it skips expired ones: there is nothing in one
+    /// to consent to.
+    ///
+    /// The marker is an absent `response_type`, which no pushed request can have: the push is
+    /// validated by the authorization endpoint's own rules (RFC 9126 section 2.1), which refuse a
+    /// missing one. Absence rather than a new field, so that a `Storage` implementor that maps
+    /// this record onto columns and has never heard of the marker still round-trips it, and so
+    /// that a store which lost it entirely would still hand back something revalidation refuses.
+    pub fn is_spent(&self) -> bool {
+        self.response_type.is_none()
+    }
+
+    /// This record turned into its spent marker: the handle, the client it is bound to, the
+    /// redirect URI and `state` a refusal needs, and the two instants. Everything else is
+    /// dropped, the `code_challenge` above all, so the store holds nothing a later reader could
+    /// mistake for, or rebuild into, the request it was.
+    pub(crate) fn into_spent(self) -> Self {
+        PushedAuthorizationRequest {
+            pushed_at: self.pushed_at,
+            redirect_uri: self.redirect_uri,
+            state: self.state,
+            ..PushedAuthorizationRequest::new(self.request_uri, self.client_id, self.expires_at)
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- RFC 9101 JAR
@@ -1073,7 +1106,7 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         // The two-shape authorization error (RFC 6749 section 4.1.2.1) collapses to one JSON body
         // here, because there is no user agent to redirect: section 2.3 says so and gives
         // `invalid_request` as the default for the non-redirectable half.
-        self.validate_direct_authorization_request(request)
+        self.validate_direct_authorization_request(request, None)
             .await
             .map_err(|e| match e {
                 AuthorizationError::Direct(error) => error,
@@ -1196,10 +1229,12 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         client_id: &str,
         request_uri: &str,
     ) -> Result<ValidatedAuthorizationRequest, AuthorizationError> {
-        // Errors here are DIRECT, never a redirect: the redirect URI lives inside the record that
-        // has not been read yet (or does not exist), and RFC 6749 section 4.1.2.1 forbids
+        // Errors BEFORE the record is in hand and bound to this client are DIRECT, never a
+        // redirect: the redirect URI lives inside the record, and RFC 6749 section 4.1.2.1 forbids
         // redirecting to a URI the server has not validated. That is the whole reason the two
-        // error shapes exist.
+        // error shapes exist. Once the record is held and its client is the presenter, a dead
+        // handle (expired, or already spent) is refused by REDIRECT to the URI that client pushed,
+        // revalidated against its registration first: see `refuse_pushed`.
         // `&'static str`: every refusal below names a condition, never a value out of the
         // request, so the description is always a constant and never needs copying.
         let direct = |code: ErrorCode, why: &'static str| {
@@ -1261,21 +1296,102 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
             ));
         }
 
+        // Section 7.3: a handle that was already used. What came back is the SPENT MARKER the
+        // first use left behind (see below), never a request: it carries no parameters, so there
+        // is nothing in it that could be authorized even if a later change forgot this check
+        // (revalidation would refuse it for the missing `response_type`). It goes back, so a third
+        // presentation is answered the same way; that write is best effort for the reason given
+        // where the marker is first written.
+        if record.is_spent() {
+            let refusal = self
+                .refuse_pushed(&record, "request_uri was already used")
+                .await;
+            let _ = self.store().put_pushed_authorization_request(record).await;
+            return Err(refusal);
+        }
+
         // Section 4: an expired request_uri MUST be rejected. Not put back: it can never become
         // valid again, so retaining it would only leave a guessable string in the store.
         if self.now() >= record.expires_at {
-            return Err(direct(
-                ErrorCode::InvalidRequestUri,
-                "request_uri has expired",
-            ));
+            return Err(self.refuse_pushed(&record, "request_uri has expired").await);
         }
 
         // Section 4 again: validated as any other authorization request would be. The pushed
         // request was validated at push time too, and doing it twice is the answer section 7.4
         // asks for, since the client's policy may have changed in between (a redirect URI removed,
         // a scope withdrawn, the client deleted outright).
-        self.validate_direct_authorization_request(&record.as_request())
+        let outcome = self
+            .validate_direct_authorization_request(&record.as_request(), None)
+            .await;
+
+        // THE SPENT MARKER. The handle is consumed (the `take` above already made that true for
+        // every concurrent caller), and what goes back under its key is a record with every
+        // authorization parameter stripped: only the client, the URI it pushed, its `state`, and
+        // the ORIGINAL deadline survive. It exists for one reason: so that presenting the handle
+        // again is answered by redirecting `invalid_request_uri` to the client, the response RFC
+        // 9126 section 4 asks for by deferring to RFC 6749 section 4.1.2.1, instead of the page a
+        // handle the server has never heard of has to get. Without it, a spent handle and an
+        // invented one are indistinguishable, and only the second may not be redirected.
+        //
+        // It is NOT a capability. `is_spent` is checked before anything else reads it, and its
+        // missing `response_type` would fail revalidation anyway, so a store that mangled it
+        // could only make the refusal less informative, never admit the request. It keeps the
+        // original `expires_at` so it lives no longer than the live handle would have, and is
+        // reclaimed by `Storage::sweep_expired` like one. A host that peeks at its store for live
+        // handles must skip it: see `PushedAuthorizationRequest::is_spent`.
+        //
+        // BEST EFFORT, and the result is deliberately discarded. The flow in front of us has
+        // already been decided by `outcome`, and failing an honest user's authorization because a
+        // bookkeeping write for a hypothetical replay failed would trade a real outage for a
+        // better error message. A marker that did not land (a store failure, or a revocation
+        // barrier refusing the write because the client was deleted in between) only means a
+        // replay gets the direct refusal instead, which is still a refusal.
+        let _ = self
+            .store()
+            .put_pushed_authorization_request(record.into_spent())
+            .await;
+        outcome
+    }
+
+    /// The `invalid_request_uri` refusal for a handle this client really did push, delivered the
+    /// way RFC 6749 section 4.1.2.1 says: by redirect to the client, when its redirect URI can
+    /// be validated, and to the user agent otherwise.
+    ///
+    /// The URI is the one the client PUSHED (or, when it pushed none, the single registered one),
+    /// put through exactly the check the authorization endpoint applies, against the registration
+    /// as it stands NOW. A redirect URI removed since the push, or a client deleted since, is not
+    /// somewhere this server may send anything, and the answer falls back to the direct one. The
+    /// caller has already established that the presenter is the client the handle is bound to
+    /// (RFC 9126 section 2.2), so a stranger holding someone else's handle never gets here: the
+    /// cross-client refusal above stays direct, because the only URI on offer belongs to a party
+    /// other than the one in front of us.
+    #[cfg(feature = "par")]
+    async fn refuse_pushed(
+        &self,
+        record: &PushedAuthorizationRequest,
+        why: &'static str,
+    ) -> AuthorizationError {
+        let error = ErrorResponse::new(ErrorCode::InvalidRequestUri).with_description(why);
+        match self
+            .validated_redirect_target(
+                Some(record.client_id.as_str()),
+                record.redirect_uri.as_deref(),
+            )
             .await
+        {
+            Ok((_, redirect_uri)) => {
+                AuthorizationError::Redirect(crate::authorization::AuthorizationErrorRedirect {
+                    redirect_uri,
+                    error,
+                    // RFC 6749 section 4.1.2.1: `state` is required in the error response when the
+                    // request carried one, and for a pushed request the request IS the pushed record.
+                    state: record.state.clone(),
+                    // RFC 9207 section 2, as on every other authorization response.
+                    iss: self.issuer_identifier().to_string(),
+                })
+            }
+            Err(_) => AuthorizationError::Direct(error),
+        }
     }
 
     /// The authorization endpoint for a request that arrived as `client_id` plus a signed
@@ -1322,7 +1438,7 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         let claims = self
             .verified_request_object(&ClientId::new(client_id), request_object)
             .map_err(AuthorizationError::Direct)?;
-        self.validate_direct_authorization_request(&claims.as_request())
+        self.validate_direct_authorization_request(&claims.as_request(), None)
             .await
     }
 

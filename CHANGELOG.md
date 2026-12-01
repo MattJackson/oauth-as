@@ -12,6 +12,32 @@ whatever version is current at each real crates.io release appear as published o
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-01
+
+### Changed
+
+- Authorization errors are redirected to the client as soon as its client and redirect URI are
+  validated (RFC 6749 s4.1.2.1, which RFC 9126 s4 defers to), with `state` and `iss`:
+  - a query request refused by `require_pushed_authorization_requests` or
+    `require_signed_request_object` is now an `invalid_request` redirect rather than a direct
+    error; with an unknown client or an unregistered redirect URI it stays direct;
+  - a `request_uri` that has expired, or was already used, presented by the client that pushed
+    it, is now an `invalid_request_uri` redirect to the redirect URI it pushed, revalidated
+    against the client's current registration. An unknown handle, another client's handle, and
+    a redirect URI withdrawn since the push are still refused directly.
+- Using a `request_uri` now leaves a spent marker under the same key until the handle's own
+  deadline: the record with every authorization parameter removed. It is what lets a replay be
+  told apart from an invented handle. Storage implementors need no change; it is an ordinary
+  record, swept by `sweep_expired`.
+- Security: the workspace lockfile moves `url` to 2.5.9 (RUSTSEC-2026-0592; reached only through
+  the conformance and Postgres crates). RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) is
+  ignored with its reasoning in `deny.toml`: that backend is nightly-only in 4.1.3 and never built.
+
+### Added
+
+- `PushedAuthorizationRequest::is_spent`, for hosts that read their own store for pending
+  pushed requests: a spent marker is not one and must be skipped like an expired record.
+
 ## [1.1.0] - 2026-11-14
 
 ### Added
