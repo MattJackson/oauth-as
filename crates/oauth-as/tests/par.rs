@@ -181,14 +181,23 @@ async fn a_request_uri_cannot_be_used_twice() {
         .await
         .expect("the first use is the legitimate one");
 
-    let replay = server
-        .validate_pushed_authorization_request("app", &pushed.request_uri)
-        .await;
-    match replay {
-        Err(AuthorizationError::Direct(error)) => {
-            assert_eq!(error.error, ErrorCode::InvalidRequestUri);
+    // Refused, and refused TO THE CLIENT: the presenter is the client the handle is bound to and
+    // the redirect URI it pushed is still registered, so RFC 9126 s4 (deferring to RFC 6749
+    // s4.1.2.1) redirects the error there, with the pushed `state`. Twice, because the spent
+    // marker has to survive its own refusal for a third presentation to be answered the same way.
+    for _ in 0..2 {
+        let replay = server
+            .validate_pushed_authorization_request("app", &pushed.request_uri)
+            .await;
+        match replay {
+            Err(AuthorizationError::Redirect(refusal)) => {
+                assert_eq!(refusal.error.error, ErrorCode::InvalidRequestUri);
+                assert_eq!(refusal.redirect_uri, "https://app.example/cb");
+                assert_eq!(refusal.state.as_deref(), Some("opaque-state"));
+                assert_eq!(refusal.iss, "https://as.example");
+            }
+            other => panic!("a replayed request_uri must be refused by redirect, got {other:?}"),
         }
-        other => panic!("a replayed request_uri must be refused, got {other:?}"),
     }
 }
 
@@ -407,14 +416,17 @@ async fn an_expired_request_uri_is_refused() {
 
     clock.advance(Duration::from_secs(61));
 
+    // Refused by redirect to the client that pushed it, for the reason the replay above is.
     match server
         .validate_pushed_authorization_request("app", &pushed.request_uri)
         .await
     {
-        Err(AuthorizationError::Direct(error)) => {
-            assert_eq!(error.error, ErrorCode::InvalidRequestUri)
+        Err(AuthorizationError::Redirect(refusal)) => {
+            assert_eq!(refusal.error.error, ErrorCode::InvalidRequestUri);
+            assert_eq!(refusal.redirect_uri, "https://app.example/cb");
+            assert_eq!(refusal.state.as_deref(), Some("opaque-state"));
         }
-        other => panic!("an expired request_uri must be refused, got {other:?}"),
+        other => panic!("an expired request_uri must be refused by redirect, got {other:?}"),
     }
 }
 
@@ -431,14 +443,44 @@ async fn requiring_par_refuses_the_same_request_in_the_query() {
     let server = server_with(cfg, clock).await;
     let challenge = challenge();
 
+    // Refused. The client and its redirect URI are valid, so the refusal is redirected to the
+    // client with its `state` (RFC 6749 s4.1.2.1, which RFC 9126 s4 defers to).
     let query = AuthorizationRequest::from_pairs(pushed_parameters(&challenge));
     match server.validate_authorization_request(&query).await {
-        Err(AuthorizationError::Direct(error)) => {
-            assert_eq!(error.error, ErrorCode::InvalidRequest)
+        Err(AuthorizationError::Redirect(refusal)) => {
+            assert_eq!(refusal.error.error, ErrorCode::InvalidRequest);
+            assert_eq!(refusal.redirect_uri, "https://app.example/cb");
+            assert_eq!(refusal.state.as_deref(), Some("opaque-state"));
+            assert_eq!(refusal.iss, "https://as.example");
         }
         other => {
             panic!("with PAR required, a query authorization request must be refused: {other:?}")
         }
+    }
+
+    // NEVER AN OPEN REDIRECT. A redirect URI the client did not register, and a client that does
+    // not exist, get the same refusal shown to the user agent instead.
+    let mut stray = pushed_parameters(&challenge);
+    stray[2] = ("redirect_uri", "https://attacker.example/cb");
+    match server
+        .validate_authorization_request(&AuthorizationRequest::from_pairs(stray))
+        .await
+    {
+        Err(AuthorizationError::Direct(error)) => {
+            assert_eq!(error.error, ErrorCode::InvalidRequest)
+        }
+        other => panic!("an unregistered redirect URI must be refused directly: {other:?}"),
+    }
+    let mut stranger = pushed_parameters(&challenge);
+    stranger[1] = ("client_id", "nobody");
+    match server
+        .validate_authorization_request(&AuthorizationRequest::from_pairs(stranger))
+        .await
+    {
+        Err(AuthorizationError::Direct(error)) => {
+            assert_eq!(error.error, ErrorCode::InvalidRequest)
+        }
+        other => panic!("an unknown client must be refused directly: {other:?}"),
     }
 
     // ... and the pushed form of the identical request still works, or "required" would just mean
@@ -831,4 +873,144 @@ fn pushed_authorization_response_debug_redacts_the_request_uri() {
     );
     // A lifetime is not a credential and is the diagnostic an operator is usually after.
     assert!(printed.contains("90"), "{printed:?}");
+}
+
+/// ATTACK, RFC 9126 s7.3. What a used handle leaves behind must not be a request. If the marker
+/// kept the pushed parameters, a store reader (a backup, a host's own peek, a later bug that
+/// skipped `is_spent`) would hold everything the original authorization said, `code_challenge`
+/// included, under a key the client was promised is dead. It keeps what a refusal needs and
+/// nothing else, and its deadline is the handle's own, so it lives no longer than the handle did.
+#[tokio::test]
+async fn a_used_handle_leaves_a_marker_with_no_request_in_it() {
+    let clock = TestClock::new();
+    let server = server_with(config(), clock.clone()).await;
+    let challenge = challenge();
+    let pushed = server
+        .pushed_authorization_request(
+            &ClientId::new("app"),
+            Some("app-secret"),
+            &pushed_parameters(&challenge),
+        )
+        .await
+        .unwrap();
+    server
+        .validate_pushed_authorization_request("app", &pushed.request_uri)
+        .await
+        .expect("the first use is the legitimate one");
+
+    let marker = server
+        .store()
+        .take_pushed_authorization_request(&pushed.request_uri)
+        .await
+        .unwrap()
+        .expect("the spent marker is stored under the handle");
+    assert_eq!(marker.client_id, ClientId::new("app"));
+    assert_eq!(
+        marker.redirect_uri.as_deref(),
+        Some("https://app.example/cb")
+    );
+    assert_eq!(marker.state.as_deref(), Some("opaque-state"));
+    assert_eq!(marker.response_type, None);
+    assert_eq!(marker.code_challenge, None);
+    assert_eq!(marker.code_challenge_method, None);
+    assert_eq!(marker.scope, None);
+    assert!(marker.resource.is_empty());
+    assert_eq!(
+        marker.expires_at,
+        clock.now() + Duration::from_secs(pushed.expires_in),
+        "the marker must keep the handle's own deadline"
+    );
+}
+
+/// NEVER AN OPEN REDIRECT, on the replay path. The redirect URI a spent or expired handle's refusal
+/// goes to is revalidated against the registration as it stands NOW: a client that has since
+/// moved off it gets the refusal shown directly, not sent to a URI it no longer owns.
+#[tokio::test]
+async fn a_dead_handle_whose_redirect_uri_was_withdrawn_is_refused_directly() {
+    let clock = TestClock::new();
+    let server = server_with(config(), clock.clone()).await;
+    let challenge = challenge();
+
+    let used = server
+        .pushed_authorization_request(
+            &ClientId::new("app"),
+            Some("app-secret"),
+            &pushed_parameters(&challenge),
+        )
+        .await
+        .unwrap();
+    server
+        .validate_pushed_authorization_request("app", &used.request_uri)
+        .await
+        .expect("the first use is the legitimate one");
+    let stale = server
+        .pushed_authorization_request(
+            &ClientId::new("app"),
+            Some("app-secret"),
+            &pushed_parameters(&challenge),
+        )
+        .await
+        .unwrap();
+
+    let mut moved = client("app");
+    moved.redirect_uris = vec!["https://app.example/moved".to_string()];
+    server.store().put_client(moved).await.unwrap();
+    clock.advance(Duration::from_secs(61));
+
+    for (what, handle) in [
+        ("spent", &used.request_uri),
+        ("expired", &stale.request_uri),
+    ] {
+        match server
+            .validate_pushed_authorization_request("app", handle)
+            .await
+        {
+            Err(AuthorizationError::Direct(error)) => {
+                assert_eq!(error.error, ErrorCode::InvalidRequestUri, "{what}")
+            }
+            other => panic!("a {what} handle with a withdrawn redirect URI: {other:?}"),
+        }
+    }
+}
+
+/// RFC 9126 s7.5 on a spent handle: a stranger presenting it learns nothing and redirects nowhere,
+/// and the marker is not destroyed by the attempt, so the client that owns it is still answered
+/// at its own redirect URI.
+#[tokio::test]
+async fn a_spent_handle_presented_by_another_client_is_refused_directly() {
+    let clock = TestClock::new();
+    let server = server_with(config(), clock).await;
+    let challenge = challenge();
+    let pushed = server
+        .pushed_authorization_request(
+            &ClientId::new("app"),
+            Some("app-secret"),
+            &pushed_parameters(&challenge),
+        )
+        .await
+        .unwrap();
+    server
+        .validate_pushed_authorization_request("app", &pushed.request_uri)
+        .await
+        .expect("the first use is the legitimate one");
+
+    match server
+        .validate_pushed_authorization_request("other", &pushed.request_uri)
+        .await
+    {
+        Err(AuthorizationError::Direct(error)) => {
+            assert_eq!(error.error, ErrorCode::InvalidRequestUri)
+        }
+        other => panic!("a stranger must never be redirected anywhere: {other:?}"),
+    }
+    match server
+        .validate_pushed_authorization_request("app", &pushed.request_uri)
+        .await
+    {
+        Err(AuthorizationError::Redirect(refusal)) => {
+            assert_eq!(refusal.error.error, ErrorCode::InvalidRequestUri);
+            assert_eq!(refusal.redirect_uri, "https://app.example/cb");
+        }
+        other => panic!("the owner's replay is still answered by redirect: {other:?}"),
+    }
 }

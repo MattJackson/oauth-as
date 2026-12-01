@@ -171,11 +171,30 @@ async fn requiring_a_signed_request_object_refuses_the_plain_query_request() {
     let pairs = query_request(&challenge);
     let request = AuthorizationRequest::from_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
 
+    // Refused, and since the client and its redirect URI are valid the refusal goes back to the
+    // client (RFC 6749 s4.1.2.1) rather than to the user agent.
+    match server.validate_authorization_request(&request).await {
+        Err(AuthorizationError::Redirect(refusal)) => {
+            assert_eq!(refusal.error.error, ErrorCode::InvalidRequest);
+            assert_eq!(refusal.redirect_uri, "https://app.example/cb");
+        }
+        other => panic!("a plain request must be refused when signing is required: {other:?}"),
+    }
+
+    // With a redirect URI the client never registered, the same refusal is shown directly: the
+    // policy gate must never become a way to send a user agent somewhere unvalidated.
+    let mut stray = pairs.clone();
+    for (name, value) in stray.iter_mut() {
+        if *name == "redirect_uri" {
+            *value = "https://attacker.example/cb".to_string();
+        }
+    }
+    let request = AuthorizationRequest::from_pairs(stray.iter().map(|(k, v)| (*k, v.as_str())));
     match server.validate_authorization_request(&request).await {
         Err(AuthorizationError::Direct(error)) => {
             assert_eq!(error.error, ErrorCode::InvalidRequest)
         }
-        other => panic!("a plain request must be refused when signing is required: {other:?}"),
+        other => panic!("an unregistered redirect URI must be refused directly: {other:?}"),
     }
 }
 
