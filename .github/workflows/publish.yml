@@ -15,13 +15,14 @@
 #      therefore a deliberate act -- editing the version in Cargo.toml -- that happens in a
 #      reviewed commit, not a button pressed at the end.
 #
-#   2. THE ENVIRONMENT GATE PAUSES THE RUN. `environment: crates-io-publish` makes the publish
-#      job wait for a human. NOTE: GitHub auto-creates a referenced environment on first use with
-#      NO protection rules, so until the owner configures required reviewers this line stops
-#      nothing. See the notes at the end of this file.
+#   2. ONLY MAIN CAN REACH THE TOKEN. Publishing is unattended by the owner's decision: there is
+#      no human approval step. `environment: crates-io-publish` restricts the publish job to the
+#      environment's deployment policy (branch `main` and tags `v*`), and the branch guard below
+#      refuses any ref but refs/heads/main from inside the workflow. So merging a version bump to
+#      main IS the release. See the notes at the end of this file.
 #
 # workflow_dispatch is kept as an escape hatch: re-running a release whose publish step failed
-# after the gate passed (a crates.io outage, an expired token) without inventing a version bump
+# after the pre-publish checks passed (a crates.io outage, an expired token) without inventing a version bump
 # to re-trigger the push.
 #
 # NO continue-on-error anywhere: every step is load-bearing and a failure is RED.
@@ -40,8 +41,8 @@ on:
 
 # LEAST PRIVILEGE FOR THE JOB TOKEN, at the workflow level so every job inherits read-only and
 # the ONE job that needs more has to say so. See dev.yml for the general reasoning. Here it also
-# means the `decide` job -- which runs unattended on every push to main, with no environment gate
-# and no human in the loop -- cannot write to the repository at all, whatever the repository's
+# means the `decide` job -- which runs on every push to main with no environment and no token --
+# cannot write to the repository at all, whatever the repository's
 # default token scope happens to be set to.
 permissions:
   contents: read
@@ -50,7 +51,7 @@ permissions:
 # a `workflow_dispatch`, so two pushes in quick succession -- or a push plus a manual dispatch --
 # would otherwise run `decide` and `publish` concurrently. Both `decide` jobs read the same manifest
 # version, both get the same "not on crates.io" answer, and both arm. One `cargo publish` then wins
-# and the other run goes red AFTER the environment approval was granted, while both race to
+# and the other run goes red AFTER its full pre-publish gate passed, while both race to
 # `git push origin "$tag"`.
 #
 # `cancel-in-progress: false` because cancelling an in-flight publish is worse than queueing behind
@@ -71,7 +72,8 @@ env:
 jobs:
   # Split out from the publish job on purpose: this job has NO environment gate and NO token, so
   # it runs unattended on every push to main and decides whether there is anything to release.
-  # The owner is only ever asked to approve a run that is genuinely going to publish something.
+  # Only a run that is genuinely going to publish something enters the environment that holds
+  # the publish token.
   decide:
     name: is there a new version to publish?
     runs-on: ubuntu-latest
@@ -89,7 +91,7 @@ jobs:
       # the repository and is reviewed with the code.
       #
       # It is in `decide` (and repeated in `publish`) because `decide` is what every path runs
-      # first, so a refusal here stops the run before any version lookup or approval request.
+      # first, so a refusal here stops the run before any version lookup or publish job.
       #
       # THROUGH `env:`, NOT `${{ }}` INSIDE THE SCRIPT. GitHub substitutes an expression textually
       # before bash ever sees the line, so a value containing a quote and a semicolon becomes
@@ -218,9 +220,9 @@ jobs:
       contents: write # to push the release tag and create the GitHub Release with signed artifacts
       id-token: write # keyless OIDC, for the SLSA build-provenance attestation and cosign signing
       attestations: write # to record the build-provenance attestation against the packaged crate
-    # GitHub AUTO-CREATES this environment on first use with no protection rules. Until the owner
-    # adds required reviewers in repository settings, this line does not gate anything. See the
-    # notes at the end of this file.
+    # No required reviewers (owner decision: CI publishes). The environment's deployment policy
+    # (main + `v*` tags) is what keeps this job, and its secret, off every other ref. GitHub
+    # AUTO-CREATES a missing environment with no policy at all. See the notes at the end of this file.
     environment: crates-io-publish
     steps:
       # THE BRANCH GUARD AGAIN, and it is here because the comment on the copy in `decide` said it
@@ -529,17 +531,18 @@ jobs:
 
 # WHAT THE OWNER MUST CONFIGURE BY HAND (none of this can be done from inside a workflow file):
 #
-# 1. Repository secret CARGO_REGISTRY_TOKEN, holding a crates.io API token scoped to publish
-#    oauth-as (Settings > Secrets and variables > Actions).
+# 1. Secret CARGO_REGISTRY_TOKEN, holding a crates.io API token scoped to publish oauth-as. It
+#    belongs on the "crates-io-publish" environment (Settings > Environments > crates-io-publish >
+#    Environment secrets), not as a repository secret, so that only a job admitted by the
+#    environment's deployment policy can read it.
 #
-# 2. A GitHub Environment named "crates-io-publish" (Settings > Environments > New environment)
-#    with "Required reviewers" turned on and the owner listed. THIS IS THE ONE THAT MATTERS:
-#    because a push to main now publishes, the required reviewer is the last thing standing
+# 2. A GitHub Environment named "crates-io-publish" with "Deployment branches and tags" set to
+#    selected refs: branch `main` and tags `v*`. Required reviewers are deliberately OFF (owner
+#    decision, Dec 2026): reaching main is the release and CI publishes without a human step. So
+#    the deployment policy, the branch guard in this file and the qa promotion are what stand
 #    between a merge and a permanent crates.io version. GitHub auto-creates the environment
-#    unprotected the first time this workflow references it, so an unconfigured environment is
-#    not an error anyone will see -- it is a gate that silently passes. Also set the "Deployment
-#    branches and tags" rule to main only, so the environment's secret is unreachable from any
-#    other branch.
+#    with NO policy the first time this workflow references it, so a missing environment
+#    is not an error anyone will see -- it is a restriction that silently does not exist.
 #
 # 3. Branch protection on main (Settings > Branches), requiring qa to have passed. main is now
 #    the release branch, so write access to main is publish access to crates.io.
