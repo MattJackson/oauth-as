@@ -356,8 +356,11 @@ async fn a_request_uri_is_accepted_at_the_authorization_endpoint() {
 }
 
 /// RFC 9126 section 4 and section 7.3: a `request_uri` is single use. The second presentation is
-/// the replay, and it is refused DIRECTLY rather than redirected, because the redirect URI lives
-/// inside a record that no longer exists.
+/// the replay, and it is refused. It is refused by REDIRECTING `invalid_request_uri` to the client,
+/// because the presenter is the client the handle was issued to and the redirect URI it pushed is
+/// still registered: RFC 9126 section 4 defers to RFC 6749 section 4.1.2.1, which sends every error
+/// to a validated redirect URI. It must carry no code, it must carry the pushed `state` so the
+/// client can correlate it, and it must name the issuer (RFC 9207 section 2).
 #[tokio::test]
 async fn a_request_uri_cannot_be_replayed_through_the_router() {
     let addr = start(false).await;
@@ -379,13 +382,53 @@ async fn a_request_uri_cannot_be_replayed_through_the_router() {
 
     let first = request(addr, "GET", &query, &[], None).await;
     assert_eq!(first.status, 302, "first use must succeed");
-
-    let replay = request(addr, "GET", &query, &[], None).await;
-    assert_ne!(
-        replay.status, 302,
-        "a spent request_uri was accepted a second time"
+    let first_location = first.header("location").expect("Location").to_string();
+    assert!(
+        first_location.contains("code="),
+        "no code in {first_location}"
     );
-    assert_eq!(replay.json()["error"], "invalid_request_uri");
+
+    // Twice, so the spent marker survives its own refusal.
+    for _ in 0..2 {
+        let replay = request(addr, "GET", &query, &[], None).await;
+        assert_eq!(
+            replay.status, 302,
+            "a replay by the client that pushed the handle is redirected to it: {:?}",
+            replay.body
+        );
+        let location = replay.header("location").expect("Location");
+        assert!(
+            location.starts_with(REDIRECT_URI),
+            "the refusal went somewhere other than the pushed redirect URI: {location}"
+        );
+        assert!(
+            location.contains("error=invalid_request_uri"),
+            "no invalid_request_uri in {location}"
+        );
+        assert!(
+            !location.contains("code="),
+            "a spent request_uri was accepted a second time: {location}"
+        );
+        assert!(
+            location.contains("state=xyz"),
+            "no pushed state in {location}"
+        );
+        assert!(location.contains("iss="), "no RFC 9207 iss in {location}");
+    }
+}
+
+/// The other half of the rule above: a handle this server never issued has no redirect URI behind
+/// it, so it is refused DIRECTLY. A redirect here would have to go to a URI nobody validated.
+#[tokio::test]
+async fn an_unknown_request_uri_is_refused_directly_through_the_router() {
+    let addr = start(false).await;
+    let query = format!(
+        "/authorize?client_id={CONFIDENTIAL_ID}\
+         &request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Anever-issued"
+    );
+    let refused = request(addr, "GET", &query, &[], None).await;
+    assert_ne!(refused.status, 302, "an invented handle was redirected");
+    assert_eq!(refused.json()["error"], "invalid_request_uri");
 }
 
 /// The converse of the routing property, and it matters just as much: a host that did NOT enable
@@ -423,24 +466,60 @@ async fn requiring_par_refuses_the_same_request_in_the_query() {
     let doc = metadata(addr).await;
     assert_eq!(doc["require_pushed_authorization_requests"], true);
 
+    // The client and its redirect URI check out, so RFC 6749 s4.1.2.1 sends the refusal to the
+    // client: an error redirect with the request's `state`, and no code.
     let refused = request(
         addr,
         "GET",
         &format!(
             "/authorize?response_type=code&client_id={CONFIDENTIAL_ID}\
-             &redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&scope=read\
+             &redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&scope=read&state=q1\
              &code_challenge={CHALLENGE}&code_challenge_method=S256"
         ),
         &[],
         None,
     )
     .await;
-
-    assert_ne!(
+    assert_eq!(
         refused.status, 302,
-        "PAR was required and a query request was authorized anyway"
+        "a refusal to a validated client is redirected: {:?}",
+        refused.body
     );
-    assert_eq!(refused.json()["error"], "invalid_request");
+    let location = refused.header("location").expect("Location");
+    assert!(
+        location.starts_with(REDIRECT_URI),
+        "redirected somewhere unexpected: {location}"
+    );
+    assert!(
+        location.contains("error=invalid_request"),
+        "no invalid_request in {location}"
+    );
+    assert!(
+        !location.contains("code="),
+        "PAR was required and a query request was authorized anyway: {location}"
+    );
+    assert!(location.contains("state=q1"), "no state in {location}");
+
+    // An unregistered redirect URI is never a destination: the same refusal, shown directly.
+    let not_registered = request(
+        addr,
+        "GET",
+        &format!(
+            "/authorize?response_type=code&client_id={CONFIDENTIAL_ID}\
+             &redirect_uri=https%3A%2F%2Fattacker.example%2Fcb&scope=read\
+             &code_challenge={CHALLENGE}&code_challenge_method=S256"
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_ne!(
+        not_registered.status,
+        302,
+        "an unregistered redirect URI was redirected to: {:?}",
+        not_registered.header("location")
+    );
+    assert_eq!(not_registered.json()["error"], "invalid_request");
 
     // And the pushed form still works, or requiring PAR would have turned the server off.
     let path = par_path(addr).await;
