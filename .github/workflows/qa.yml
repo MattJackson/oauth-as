@@ -632,7 +632,7 @@ jobs:
         uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master, 2026-08-05
         with:
           toolchain: "1.88"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2, 2026-08-06
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-08-06
         with:
           key: msrv-1.88-p256
       - name: build on 1.88, ES256 backend
@@ -1108,7 +1108,7 @@ jobs:
       # The version the job actually runs is pinned in
       # crates/oauth-as-conformance/interop/go/go.mod, with go.sum locking the module hashes.
       # This only supplies a toolchain new enough to build it.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.25"
       - name: Prove the interop gate can go RED
@@ -1449,7 +1449,7 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-08-06
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2, 2026-09-18
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2, 2026-09-18
         with:
           tool: cargo-llvm-cov
       - name: coverage (llvm-cov, all features)
