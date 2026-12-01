@@ -65,6 +65,14 @@ Also covers `par-attempt-to-use-expired-request_uri`,
 `par-attempt-to-use-request_uri-for-different-client` (modules [1:37], [1:40]) and any
 other authorization-endpoint rejection, since the fix is generic over the error page.
 
+**Update (1.2.0):** three of these modules no longer reach the error page. Since 1.2.0 the
+library redirects `invalid_request` (query request refused by the PAR-only policy) and
+`invalid_request_uri` (a reused or expired `request_uri` presented by the client that pushed it)
+to the client once its client and redirect URI are validated, as RFC 6749 s4.1.2.1 asks; the
+suite then ends those modules on its callback. `par-attempt-to-use-request_uri-for-different-client`
+still gets the error page: the only redirect URI on offer belongs to another client, so a direct
+refusal is the only correct answer, and the rejection task above still covers it.
+
 ---
 
 ## D2 — Fixture cannot simulate user rejection or a two-visit (deferred-auth) flow  (category: fixture for module A; fixture AND core for module B — both ACCEPTED as expected failures, NOT passes)
