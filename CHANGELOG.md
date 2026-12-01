@@ -29,6 +29,9 @@ whatever version is current at each real crates.io release appear as published o
   deadline: the record with every authorization parameter removed. It is what lets a replay be
   told apart from an invented handle. Storage implementors need no change; it is an ordinary
   record, swept by `sweep_expired`.
+- Security: the workspace lockfile moves `url` to 2.5.9 (RUSTSEC-2026-0592; reached only through
+  the conformance and Postgres crates). RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) is
+  ignored with its reasoning in `deny.toml`: that backend is nightly-only in 4.1.3 and never built.
 
 ### Added
 
