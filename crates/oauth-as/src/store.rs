@@ -876,11 +876,15 @@ pub trait Storage: Send + Sync {
     /// requests exactly one caller receives the record and every other caller sees `None`. A plain
     /// read-then-delete reintroduces the replay this is here to prevent.
     ///
-    /// Unlike [`Storage::take_authorization_code`], nothing is put back after a SUCCESSFUL
-    /// resolution: a spent handle minted no credential of its own, so there is nothing a later
-    /// presentation of it could need to be recognised for, and retaining it would only keep a live
-    /// capability string in the store. The server DOES put it back when the handle was presented by
-    /// the wrong client, so that a stranger cannot destroy a legitimate client's request.
+    /// After a resolution the server puts back a SPENT MARKER under the same key, through
+    /// [`Storage::put_pushed_authorization_request`]: the record with every authorization
+    /// parameter stripped and its original deadline kept (see
+    /// [`crate::par::PushedAuthorizationRequest::is_spent`]). It is not a capability, it carries
+    /// nothing that could be authorized, and it lets a replay be refused by redirect to the client
+    /// rather than as an unknown handle. An implementor needs to do nothing special for it: it is
+    /// an ordinary record, swept by [`Storage::sweep_expired`] at the same deadline the live handle
+    /// had. The server also puts the record back unchanged when the handle was presented by the
+    /// wrong client, so that a stranger cannot destroy a legitimate client's request.
     #[cfg(feature = "par")]
     fn take_pushed_authorization_request(
         &self,

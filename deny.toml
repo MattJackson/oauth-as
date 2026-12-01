@@ -30,6 +30,16 @@ ignore = [
     # exercises the `rsa` private-key path. This ignore is revisited on every `rsa` release and
     # removed the moment a fixed version exists.
     "RUSTSEC-2023-0071",
+    # RUSTSEC-2026-0620: curve25519-dalek scalar multiplication bug in the AVX-512 BACKEND only.
+    #
+    # WHY IGNORED, not fixed: the only patched release is curve25519-dalek 5.1.0, which needs
+    # ed25519-dalek 3 (rust-version 1.85, a new major API) for the optional `jwt-ed25519` backend;
+    # no 4.x fix exists. The bug is unreachable in 4.1.3 as built here: its AVX-512 backend is
+    # compiled in only with `--cfg curve25519_dalek_backend="unstable_avx512"` on NIGHTLY, which no
+    # build of this crate sets, and the serial/fiat/AVX2 backends are unaffected (advisory text and
+    # dalek#934). The same reasoning and the same ignore stand in the Busbar engine. Removed when
+    # the ed25519 backend moves to ed25519-dalek 3. Keep in lock-step with supply-chain.yml.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

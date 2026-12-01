@@ -78,5 +78,6 @@ jobs:
       # deny.toml: no fixed version exists, it affects RSA SIGNING (not the verification this crate
       # performs), and in-process RSA signing is an opt-in, documented lower-assurance posture. Keep
       # this flag and deny.toml's `ignore` list in lock-step.
+      # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend, nightly-only in 4.1.3): see deny.toml.
       - name: cargo audit
-        run: cargo audit --ignore RUSTSEC-2023-0071
+        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620

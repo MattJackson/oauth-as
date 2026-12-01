@@ -4446,38 +4446,53 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         // takes query parameters, so refusing here is what makes the policy hold; `par.rs` reaches
         // the validation below directly, having already established that the request was pushed or
         // signed.
+        //
+        // THE REFUSAL IS DECIDED HERE BUT DELIVERED AFTER STEPS 1 AND 2 BELOW. RFC 6749 section
+        // 4.1.2.1 sorts every authorization error by one question: have the client and the
+        // redirect URI been validated? If not, the error is shown to the user agent and never
+        // sent anywhere; if so, it is redirected to the client with `state`, and RFC 9126 section
+        // 4 refers back to exactly that section for its own errors. A request refused by this
+        // policy is an ordinary invalid request in that sense, so its client deserves the answer
+        // at its own registered address (FAPI 2.0's conformance suite accepts either, and a page
+        // the client never sees is the worse of the two). Answering it before the client was
+        // looked up made every such refusal a page, including the ones whose redirect URI was
+        // perfectly trustworthy. The policy still cannot be bypassed: whatever the delivery, the
+        // request ends in a refusal and no step after the redirect URI check is reached.
+        #[allow(unused_mut)]
+        let mut policy: Option<&'static str> = None;
         #[cfg(feature = "par")]
         if matches!(&self.config.par, Some(par) if par.require_pushed_authorization_requests) {
-            return Err(AuthorizationError::Direct(
-                ErrorResponse::new(ErrorCode::InvalidRequest).with_description(
-                    "this server accepts authorization request data only via PAR (RFC 9126 s4)",
-                ),
-            ));
+            policy =
+                Some("this server accepts authorization request data only via PAR (RFC 9126 s4)");
         }
         #[cfg(feature = "jar")]
-        if matches!(&self.config.jar, Some(jar) if jar.require_signed_request_object) {
-            return Err(AuthorizationError::Direct(
-                ErrorResponse::new(ErrorCode::InvalidRequest).with_description(
-                    "this server requires a signed request object (RFC 9101 s10.5)",
-                ),
-            ));
+        if policy.is_none()
+            && matches!(&self.config.jar, Some(jar) if jar.require_signed_request_object)
+        {
+            policy = Some("this server requires a signed request object (RFC 9101 s10.5)");
         }
-        self.validate_direct_authorization_request(request).await
+        self.validate_direct_authorization_request(request, policy)
+            .await
     }
 
-    /// The validation itself, with no policy gate in front of it.
+    /// The validation itself, with the policy gate's verdict passed in rather than enforced.
     ///
     /// Split out for RFC 9126 / RFC 9101: a pushed or signed request has ALREADY satisfied the
     /// policy the wrapper above enforces, and it arrives as parameters rather than as a query, so
-    /// it needs this and not the wrapper. Everything else about it is unchanged, which is the
-    /// point: the PAR endpoint validates a pushed request by calling exactly the function the
-    /// authorization endpoint calls, so the two cannot drift.
+    /// it passes `None` here. Everything else about it is unchanged, which is the point: the PAR
+    /// endpoint validates a pushed request by calling exactly the function the authorization
+    /// endpoint calls, so the two cannot drift.
+    ///
+    /// `policy` is the refusal the wrapper decided on, if any. It is reported right after the
+    /// client and the redirect URI are validated (steps 1 and 2), so it is redirected exactly when
+    /// RFC 6749 section 4.1.2.1 allows a redirect and shown to the user agent otherwise.
     // `clippy::result_large_err` here is a measured false positive: boxing the error is strictly
     // worse because the `Ok` arm dominates the `Result`'s size. See `tests/allocation_paths.rs`.
     #[allow(clippy::result_large_err)]
     pub(crate) async fn validate_direct_authorization_request(
         &self,
         request: &AuthorizationRequest<'_>,
+        policy: Option<&'static str>,
     ) -> Result<ValidatedAuthorizationRequest, AuthorizationError> {
         // THE THROTTLE, and this endpoint had none. RFC 9700 section 4.13 is about credential
         // stuffing at the token endpoint; this one takes NO CREDENTIAL, which is precisely why it
@@ -4504,7 +4519,7 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
             ));
         }
         let outcome = self
-            .validate_direct_authorization_request_inner(request)
+            .validate_direct_authorization_request_inner(request, policy)
             .await;
         // Reported back so a limiter can count FAILURES rather than traffic, exactly as the token
         // plane does. A refused authorization request is the signal worth counting here: a caller
@@ -4519,18 +4534,23 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         outcome
     }
 
-    /// The validation itself, with the throttle above already satisfied.
+    /// Steps 1 and 2 of the validation below, the two RFC 6749 section 4.1.2.1 puts first: the
+    /// client, and the redirect URI it is entitled to, resolved together because neither means
+    /// anything without the other.
     ///
-    /// Split out so that every `?` below reports its refusal to the limiter through ONE place. The
-    /// alternative, threading `hooks.record` through a dozen early returns, is the shape that ends
-    /// with one path that forgot to.
-    // `clippy::result_large_err` here is a measured false positive: boxing the error is strictly
-    // worse because the `Ok` arm dominates the `Result`'s size. See `tests/allocation_paths.rs`.
+    /// Every refusal here is `Direct`: until this returns `Ok`, there is no address an error may
+    /// be sent to. Everything after it may redirect to the URI it returns, and nothing else may.
+    ///
+    /// ONE copy, shared by the query path and by the RFC 9126 refusals in `par.rs` that redirect
+    /// a dead `request_uri` to the URI its client pushed. A second copy of an exact-match rule is
+    /// the copy that drifts, and the drift is an open redirect.
+    // `clippy::result_large_err`: see `validate_authorization_request`.
     #[allow(clippy::result_large_err)]
-    async fn validate_direct_authorization_request_inner(
+    pub(crate) async fn validated_redirect_target(
         &self,
-        request: &AuthorizationRequest<'_>,
-    ) -> Result<ValidatedAuthorizationRequest, AuthorizationError> {
+        client_id: Option<&str>,
+        redirect_uri: Option<&str>,
+    ) -> Result<(std::sync::Arc<Client>, String), AuthorizationError> {
         // `&'static str`: every description below is a constant naming a condition, never a
         // value out of the request, so the refusal borrows it rather than copying it. The
         // authorization endpoint is unauthenticated, so its refusal rate is the attacker's to
@@ -4541,9 +4561,7 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
 
         // 1. The client. An unknown client_id and a malformed one collapse into one answer: the
         //    user agent is untrusted here, and telling it which client ids exist helps nobody.
-        let client_id = request
-            .client_id
-            .as_deref()
+        let client_id = client_id
             .filter(|s| !s.is_empty())
             .ok_or_else(|| direct(ErrorCode::InvalidRequest, "missing client_id"))?;
         let client = self
@@ -4557,14 +4575,7 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         //    except that RFC 8252 section 7.3 requires an arbitrary request-time port for a
         //    public native client's HTTP loopback IP redirect. The scheme, literal host, path
         //    and query still match exactly; the requested URI is retained for code redemption.
-        //
-        //    WHETHER IT WAS SENT is recorded as well as what it resolved to, because RFC 6749
-        //    section 4.1.3 makes the token endpoint's copy of this parameter conditional on the
-        //    authorization request having carried one. The resolved value below cannot answer that
-        //    question: the section 3.1.2.3 omission path fills it in from the registration, so both
-        //    cases arrive at the token endpoint looking identical.
-        let redirect_uri_was_explicit = request.redirect_uri.is_some();
-        let redirect_uri = match request.redirect_uri.as_deref() {
+        let redirect_uri = match redirect_uri {
             Some(requested) => client
                 .redirect_uris
                 .iter()
@@ -4603,6 +4614,36 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
                 }
             },
         };
+        Ok((client, redirect_uri))
+    }
+
+    /// The validation itself, with the throttle above already satisfied.
+    ///
+    /// Split out so that every `?` below reports its refusal to the limiter through ONE place. The
+    /// alternative, threading `hooks.record` through a dozen early returns, is the shape that ends
+    /// with one path that forgot to.
+    // `clippy::result_large_err` here is a measured false positive: boxing the error is strictly
+    // worse because the `Ok` arm dominates the `Result`'s size. See `tests/allocation_paths.rs`.
+    #[allow(clippy::result_large_err)]
+    async fn validate_direct_authorization_request_inner(
+        &self,
+        request: &AuthorizationRequest<'_>,
+        policy: Option<&'static str>,
+    ) -> Result<ValidatedAuthorizationRequest, AuthorizationError> {
+        // 1 and 2. The client and its redirect URI: see `validated_redirect_target`.
+        //
+        // WHETHER IT WAS SENT is recorded as well as what it resolved to, because RFC 6749
+        // section 4.1.3 makes the token endpoint's copy of this parameter conditional on the
+        // authorization request having carried one. The resolved value below cannot answer that
+        // question: the section 3.1.2.3 omission path fills it in from the registration, so both
+        // cases arrive at the token endpoint looking identical.
+        let redirect_uri_was_explicit = request.redirect_uri.is_some();
+        let (client, redirect_uri) = self
+            .validated_redirect_target(
+                request.client_id.as_deref(),
+                request.redirect_uri.as_deref(),
+            )
+            .await?;
 
         // From here the redirect URI is trusted, so errors go back to the client (section
         // 4.1.2.1) carrying the state that lets it correlate them.
@@ -4617,6 +4658,13 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
                 iss: self.issuer_identifier().to_string(),
             })
         };
+
+        // The deployment's policy refusal (RFC 9126 s4 PAR-only, RFC 9101 s10.5 signed-only),
+        // FIRST among the redirectable errors: nothing else about a request this server will not
+        // take by this route is worth reporting. See `validate_authorization_request`.
+        if let Some(why) = policy {
+            return Err(redirect(ErrorCode::InvalidRequest, why));
+        }
 
         // 3. response_type. OAuth 2.1 removes the implicit grant, so `token` is not merely
         //    unsupported by this server, it is gone from the protocol.
