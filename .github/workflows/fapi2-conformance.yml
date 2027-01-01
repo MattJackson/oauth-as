@@ -83,7 +83,7 @@ jobs:
       - name: Install Rust toolchain
         # SAME pin as qa.yml and dev.yml, so a run of this job builds against the exact toolchain
         # every other gate in this repository builds against, not a moving "latest".
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-08-05
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-08-05
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -93,7 +93,7 @@ jobs:
       - name: Set up JDK (the OIDF suite is a Maven/Spring Boot application)
         # v6 verified against the actions/setup-java GitHub releases (latest tag v6.0.1, major
         # tag v6 exists) at the time this pin was written.
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "21"
