@@ -77,8 +77,8 @@ oauth-as = { version = "1", path = "../oauth-as" }
 # not configure, and a TLS stack it does not use would be attack surface plus a C toolchain.
 # Depend on the driver directly. The umbrella sqlx crate resolves unused SQLite/MySQL
 # packages into Cargo.lock, including a vulnerable SQLite version that Postgres never uses.
-sqlx-core = { version = "0.8", default-features = false, features = ["_rt-tokio", "json"] }
-sqlx-postgres = { version = "0.8", default-features = false, features = ["json"] }
+sqlx-core = { version = "0.9", default-features = false, features = ["_rt-tokio", "json"] }
+sqlx-postgres = { version = "0.9", default-features = false, features = ["json"] }
 
 # The record payload is `serde_json::to_value` over the core's own types, which already derive
 # Serialize/Deserialize unconditionally. No mapping layer, and no risk of this crate's idea of a
